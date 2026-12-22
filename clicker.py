@@ -1,77 +1,48 @@
-from utils import random_delay
-
-import sys
+"""Clicks a mouse button over and over."""
+import random
 import time
-import threading
-import subprocess
+from collections import deque
 
-if sys.platform.startswith("win"):
-    import ctypes
+from pynput import mouse
 
-class AutoClicker:
+from worker import Worker, wait_until
+
+MAX_LAG = 0.05  # seconds the loop may catch up after a slow click
+
+
+class AutoClicker(Worker):
     def __init__(self, config):
+        super().__init__()
         self.config = config
-        self.running = False
-        self.thread = None
-        self.cps = 0
+        self._mouse = mouse.Controller()
+        self._recent = deque()
 
-    def start(self):
-        if not self.running:
-            self.running = True
-            self.thread = threading.Thread(target=self._click_loop)
-            self.thread.start()
+    @property
+    def cps(self):
+        """Clicks made during the last second."""
+        cutoff = time.perf_counter() - 1
+        return sum(1 for moment in tuple(self._recent) if moment > cutoff)
 
-    def stop(self):
-        self.running = False
+    def next_delay(self):
+        """Seconds until the next click."""
+        delay = self.config.delay_ms
+        if self.config.spread:
+            spread = self.config.spread_ms
+            delay = random.uniform(max(1, delay - spread), delay + spread)
+        return delay / 1000
 
-    def _click_loop(self):
-        click_count = 0
-        start_time = time.time()
-        last_update = start_time
+    def _run(self, stop):
+        button = mouse.Button[self.config.button]
+        self._recent.clear()
+        due = time.perf_counter()
 
-        if sys.platform.startswith("win"):
-            user32 = ctypes.windll.user32
-            MOUSEEVENTF_LEFTDOWN = 0x0002
-            MOUSEEVENTF_LEFTUP = 0x0004
-            MOUSEEVENTF_RIGHTDOWN = 0x0008
-            MOUSEEVENTF_RIGHTUP = 0x0010
+        while not stop.is_set():
+            self._mouse.click(button)
 
-            while self.running:
-                if self.config.button == "left":
-                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                elif self.config.button == "right":
-                    user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                    user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                click_count += 1
-                now = time.time()
-                if now - last_update >= 1:
-                    self.cps = click_count
-                    click_count = 0
-                    last_update = now
-                if self.config.spread:
-                    min_delay = max(0, self.config.delay - self.config.spread_amount)
-                    sleep_time = random_delay(min_delay, self.config.delay + self.config.spread_amount)/1000.0
-                else:
-                    sleep_time = self.config.delay
-                time.sleep(sleep_time)
-        elif sys.platform.startswith("linux"):
-            while self.running:
-                if self.config.button == "left":
-                    subprocess.call(["xdotool", "click", "1"])
-                elif self.config.button == "right":
-                    subprocess.call(["xdotool", "click", "3"])
-                elif self.config.button == "middle":
-                    subprocess.call(["xdotool", "click", "2"])
-                click_count += 1
-                now = time.time()
-                if now - last_update >= 1.0:
-                    self.cps = click_count
-                    click_count = 0
-                    last_update = now
-                if self.config.spread:
-                    min_delay = max(0, self.config.delay - self.config.spread_amount)
-                    sleep_time = random_delay(min_delay, self.config.delay + self.config.spread_amount)/1000.0
-                else:
-                    sleep_time = self.config.delay
-                time.sleep(sleep_time)
+            now = time.perf_counter()
+            self._recent.append(now)
+            while self._recent[0] < now - 1:
+                self._recent.popleft()
+
+            due = max(due + self.next_delay(), now - MAX_LAG)
+            wait_until(due, stop)
